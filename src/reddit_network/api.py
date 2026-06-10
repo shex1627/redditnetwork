@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import logging
+import time
+from collections import defaultdict
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from slowapi import Limiter
-from slowapi.errors import RateLimitExceeded
-from slowapi.util import get_remote_address
 
 from reddit_network.config import DEFAULT_MIN_RELEVANCE, DEFAULT_TOP_N_COMMENTERS
-from reddit_network.pipeline import discover_subreddits
+from reddit_network.pipeline import discover_subreddits, explore_subreddit
 
 logging.basicConfig(
     level=logging.INFO,
@@ -22,18 +21,30 @@ logging.basicConfig(
 
 logger = logging.getLogger(__name__)
 
-limiter = Limiter(key_func=get_remote_address)
 app = FastAPI(title="Reddit Network Discovery", version="0.1.0", docs_url=None, redoc_url=None)
-app.state.limiter = limiter
+
+# ---------------------------------------------------------------------------
+# Simple in-memory rate limiter (replaces slowapi to avoid parameter issues)
+# ---------------------------------------------------------------------------
+
+_rate_buckets: dict[str, list[float]] = defaultdict(list)
+RATE_LIMIT = 5  # requests per minute
+RATE_WINDOW = 60  # seconds
 
 
-@app.exception_handler(RateLimitExceeded)
-async def _rate_limit_handler(request: Request, exc: RateLimitExceeded) -> JSONResponse:
-    logger.warning("Rate limit exceeded: %s", request.client.host)
-    return JSONResponse(
-        status_code=429,
-        content={"detail": "Rate limit exceeded. Try again in a minute."},
-    )
+def _check_rate_limit(request: Request) -> None:
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    bucket = _rate_buckets[client_ip]
+    # Prune old entries
+    _rate_buckets[client_ip] = [t for t in bucket if now - t < RATE_WINDOW]
+    if len(_rate_buckets[client_ip]) >= RATE_LIMIT:
+        logger.warning("Rate limit exceeded: %s", client_ip)
+        raise HTTPException(
+            status_code=429,
+            detail="Rate limit exceeded. Try again in a minute.",
+        )
+    _rate_buckets[client_ip].append(now)
 
 
 # ---------------------------------------------------------------------------
@@ -93,28 +104,11 @@ class DiscoverResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Endpoints
+# Helper to build response from DiscoveryResult
 # ---------------------------------------------------------------------------
 
 
-@app.post("/discover", response_model=DiscoverResponse)
-@limiter.limit("5/minute")
-def discover(request: Request, req: DiscoverRequest) -> DiscoverResponse:
-    """Run the discovery pipeline and return structured results."""
-    logger.info("POST /discover — url=%s top_n=%d min_rel=%d", req.post_url, req.top_n_commenters, req.min_relevance)
-    try:
-        result = discover_subreddits(
-            post_url=req.post_url,
-            top_n_commenters=req.top_n_commenters,
-            min_relevance=req.min_relevance,
-        )
-    except ValueError as exc:
-        logger.warning("Bad request: %s", exc)
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
-        logger.exception("Pipeline failed")
-        raise HTTPException(status_code=500, detail="Internal server error")
-
+def _build_response(result) -> DiscoverResponse:
     return DiscoverResponse(
         post=PostOut(
             post_id=result.post.post_id,
@@ -162,6 +156,67 @@ def discover(request: Request, req: DiscoverRequest) -> DiscoverResponse:
         llm_filtered=result.llm_filtered,
         warnings=result.warnings,
     )
+
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.post("/discover", response_model=DiscoverResponse)
+def discover(req: DiscoverRequest, request: Request) -> DiscoverResponse:
+    """Run the discovery pipeline and return structured results."""
+    _check_rate_limit(request)
+    logger.info("POST /discover — url=%s top_n=%d min_rel=%d", req.post_url, req.top_n_commenters, req.min_relevance)
+    try:
+        result = discover_subreddits(
+            post_url=req.post_url,
+            top_n_commenters=req.top_n_commenters,
+            min_relevance=req.min_relevance,
+        )
+    except ValueError as exc:
+        logger.warning("Bad request: %s", exc)
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        logger.exception("Pipeline failed")
+        raise HTTPException(status_code=500, detail="Internal server error")
+
+    return _build_response(result)
+
+
+class ExploreRequest(BaseModel):
+    subreddit: str = Field(max_length=100)
+    anchor_title: str = Field(max_length=500)
+    anchor_subreddit: str = Field(max_length=100)
+    top_n_commenters: int = Field(default=DEFAULT_TOP_N_COMMENTERS, ge=1, le=50)
+    min_relevance: int = Field(default=DEFAULT_MIN_RELEVANCE, ge=0, le=10)
+
+
+@app.post("/explore", response_model=DiscoverResponse)
+def explore(req: ExploreRequest, request: Request) -> DiscoverResponse:
+    """Explore a discovered subreddit — run the pipeline on its top post,
+    anchored to the original topic to prevent drift."""
+    _check_rate_limit(request)
+    logger.info(
+        "POST /explore — sub=%s anchor='%s' (r/%s)",
+        req.subreddit, req.anchor_title[:60], req.anchor_subreddit,
+    )
+    try:
+        result = explore_subreddit(
+            subreddit_name=req.subreddit,
+            anchor_title=req.anchor_title,
+            anchor_subreddit=req.anchor_subreddit,
+            top_n_commenters=req.top_n_commenters,
+            min_relevance=req.min_relevance,
+        )
+    except ValueError as exc:
+        logger.warning("Bad request: %s", exc)
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        logger.exception("Explore pipeline failed")
+        raise HTTPException(status_code=500, detail="Internal server error")
+
+    return _build_response(result)
 
 
 @app.get("/health")

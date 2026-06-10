@@ -80,6 +80,52 @@ def get_reddit_client() -> praw.Reddit:
     )
 
 
+def fetch_subreddit_top_post(
+    reddit: praw.Reddit,
+    subreddit_name: str,
+    time_filter: str = "week",
+) -> PostInfo | None:
+    """Fetch the top post from a subreddit (by score in the given time window).
+
+    Returns None if the subreddit is inaccessible or has no posts.
+    """
+    try:
+        subreddit = reddit.subreddit(subreddit_name)
+        for submission in subreddit.top(time_filter=time_filter, limit=5):
+            # Pick the first post with a reasonable number of comments
+            if submission.num_comments >= 5:
+                author = submission.author.name if submission.author else None
+                return PostInfo(
+                    post_id=submission.id,
+                    title=submission.title,
+                    subreddit=submission.subreddit.display_name,
+                    score=submission.score,
+                    num_comments=submission.num_comments,
+                    url=submission.url,
+                    author=author,
+                )
+        # Fallback: take the very first top post even if few comments
+        for submission in subreddit.top(time_filter=time_filter, limit=1):
+            author = submission.author.name if submission.author else None
+            return PostInfo(
+                post_id=submission.id,
+                title=submission.title,
+                subreddit=submission.subreddit.display_name,
+                score=submission.score,
+                num_comments=submission.num_comments,
+                url=submission.url,
+                author=author,
+            )
+    except (
+        prawcore.exceptions.NotFound,
+        prawcore.exceptions.Forbidden,
+        prawcore.exceptions.Redirect,
+        prawcore.exceptions.BadRequest,
+    ) as exc:
+        logger.warning("Could not fetch top post from r/%s: %s", subreddit_name, exc)
+    return None
+
+
 def fetch_post(reddit: praw.Reddit, post_id: str) -> PostInfo:
     """Fetch metadata for a single post."""
     submission = reddit.submission(id=post_id)

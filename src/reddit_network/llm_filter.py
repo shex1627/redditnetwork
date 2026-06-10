@@ -44,17 +44,62 @@ Subreddits to evaluate:
 
 Respond with ONLY the JSON array, no other text."""
 
+ANCHORED_FILTER_PROMPT = """\
+You are a subreddit relevance classifier.
+
+CONTEXT: The user originally started exploring from a post titled \
+"{anchor_title}" in r/{anchor_subreddit}. We are now analyzing a \
+related subreddit (r/{source_subreddit}) to discover second-degree \
+community connections.
+
+The current post being analyzed is titled "{post_title}" from \
+r/{source_subreddit}. Here are subreddits frequently visited by \
+the top commenters on that post.
+
+For each subreddit, decide if it is related to the ORIGINAL topic \
+("{anchor_title}" from r/{anchor_subreddit}). Be strict — filter out \
+subreddits that are only related to the intermediate subreddit but \
+not to the original topic.
+
+Return a JSON array of objects with exactly these fields:
+- "name": the subreddit name without the "r/" prefix (exactly as given in the list)
+- "relevance": an integer 0-10 (10 = highly relevant to the ORIGINAL topic, 0 = unrelated)
+- "reason": a short one-line explanation of relevance to the original topic
+
+Only include subreddits with relevance >= {min_relevance}. \
+Remove anything clearly unrelated (personal hobbies, geographic subs, \
+general entertainment, meme subs) and anything that drifts from the \
+original topic.
+
+Subreddits to evaluate:
+{subreddit_list}
+
+Respond with ONLY the JSON array, no other text."""
+
+
+@dataclass
+class AnchorContext:
+    """Original post context for recursive/explore discovery — prevents topic drift."""
+
+    title: str
+    subreddit: str
+
 
 def filter_subreddits(
     subreddits: list[SubredditStat],
     post_title: str,
     source_subreddit: str,
     min_relevance: int = 5,
+    anchor: AnchorContext | None = None,
 ) -> tuple[list[FilteredSubreddit], bool]:
     """Filter subreddits by LLM-assessed relevance.
 
     Returns (filtered_list, llm_succeeded).
     If the LLM call fails, returns all subreddits unscored with llm_succeeded=False.
+
+    When ``anchor`` is provided, the LLM evaluates relevance against the
+    *original* post topic rather than the current one — preventing topic
+    drift in recursive/explore discovery.
     """
     if not subreddits:
         return [], True
@@ -69,12 +114,22 @@ def filter_subreddits(
         for s in subreddits
     )
 
-    prompt = FILTER_PROMPT.format(
-        post_title=post_title,
-        source_subreddit=source_subreddit,
-        min_relevance=min_relevance,
-        subreddit_list=sub_list,
-    )
+    if anchor:
+        prompt = ANCHORED_FILTER_PROMPT.format(
+            anchor_title=anchor.title,
+            anchor_subreddit=anchor.subreddit,
+            post_title=post_title,
+            source_subreddit=source_subreddit,
+            min_relevance=min_relevance,
+            subreddit_list=sub_list,
+        )
+    else:
+        prompt = FILTER_PROMPT.format(
+            post_title=post_title,
+            source_subreddit=source_subreddit,
+            min_relevance=min_relevance,
+            subreddit_list=sub_list,
+        )
 
     logger.info("Sending %d subreddits to LLM for relevance filtering", len(subreddits))
     logger.debug("LLM prompt:\n%s", prompt)
