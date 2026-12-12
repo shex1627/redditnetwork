@@ -6,3 +6,10 @@ build/
 .env
 .pytest_cache/
 .venv/
+
+# Local / experimental (not pushed)
+.DS_Store
+data/
+notebooks/
+lib/
+scripts/

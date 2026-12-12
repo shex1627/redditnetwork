@@ -37,6 +37,14 @@ class PostInfo:
 
 
 @dataclass
+class SubredditInfo:
+    name: str
+    subscribers: int
+    public_description: str
+    over_18: bool
+
+
+@dataclass
 class CommentInfo:
     author: str
     body: str
@@ -124,6 +132,68 @@ def fetch_subreddit_top_post(
     ) as exc:
         logger.warning("Could not fetch top post from r/%s: %s", subreddit_name, exc)
     return None
+
+
+def search_posts(
+    reddit: praw.Reddit,
+    query: str,
+    subreddit: str | None = None,
+    sort: str = "relevance",
+    time_filter: str = "all",
+    limit: int = 10,
+) -> list[PostInfo]:
+    """Search Reddit posts by keyword.
+
+    Searches within `subreddit` if given, otherwise across all of Reddit
+    (r/all). `sort` is one of "relevance", "hot", "top", "new", "comments".
+    `time_filter` (only meaningful for sort="top") is one of "all", "year",
+    "month", "week", "day", "hour".
+    """
+    target = reddit.subreddit(subreddit) if subreddit else reddit.subreddit("all")
+    results: list[PostInfo] = []
+    try:
+        for submission in target.search(
+            query, sort=sort, time_filter=time_filter, limit=limit
+        ):
+            author = submission.author.name if submission.author else None
+            results.append(
+                PostInfo(
+                    post_id=submission.id,
+                    title=submission.title,
+                    subreddit=submission.subreddit.display_name,
+                    score=submission.score,
+                    num_comments=submission.num_comments,
+                    url=submission.url,
+                    author=author,
+                )
+            )
+    except (
+        prawcore.exceptions.NotFound,
+        prawcore.exceptions.Forbidden,
+        prawcore.exceptions.Redirect,
+        prawcore.exceptions.BadRequest,
+    ) as exc:
+        logger.warning("Search failed for query=%r subreddit=%r: %s", query, subreddit, exc)
+    return results
+
+
+def search_subreddits(
+    reddit: praw.Reddit,
+    query: str,
+    limit: int = 10,
+) -> list[SubredditInfo]:
+    """Find subreddits whose name/description match `query`."""
+    results: list[SubredditInfo] = []
+    for sub in reddit.subreddits.search(query, limit=limit):
+        results.append(
+            SubredditInfo(
+                name=sub.display_name,
+                subscribers=sub.subscribers or 0,
+                public_description=(sub.public_description or "").strip(),
+                over_18=bool(sub.over18),
+            )
+        )
+    return results
 
 
 def fetch_post(reddit: praw.Reddit, post_id: str) -> PostInfo:
