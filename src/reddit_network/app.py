@@ -180,6 +180,118 @@ else:
 
 st.markdown(sub_table)
 
+# --- Explore buttons — "go deeper" into a discovered subreddit ---
+st.subheader("Explore Deeper")
+st.caption(
+    "Pick a discovered subreddit to run the pipeline on its top post. "
+    "Results are anchored to your original topic to prevent drift."
+)
+
+explore_cols = st.columns(min(len(filtered), 4))
+for i, s in enumerate(filtered[:4]):
+    with explore_cols[i]:
+        if st.button(
+            f"Explore r/{s['name']}",
+            key=f"explore_{s['name']}",
+        ):
+            st.session_state["explore_target"] = s["name"]
+
+if "explore_target" in st.session_state:
+    target_sub = st.session_state.pop("explore_target")
+    with st.status(f"Exploring r/{target_sub}...", expanded=True) as status:
+        try:
+            resp = requests.post(
+                f"{API_BASE}/explore",
+                json={
+                    "subreddit": target_sub,
+                    "anchor_title": post["title"],
+                    "anchor_subreddit": post["subreddit"],
+                    "top_n_commenters": top_n,
+                    "min_relevance": min_relevance,
+                },
+                timeout=180,
+            )
+        except requests.ConnectionError:
+            status.update(label="Error", state="error")
+            st.error("Could not connect to the API server.")
+            st.stop()
+
+        if resp.status_code == 429:
+            status.update(label="Rate limited", state="error")
+            st.error("Too many requests — please wait a minute.")
+            st.stop()
+
+        if resp.status_code != 200:
+            status.update(label="Error", state="error")
+            detail = resp.json().get("detail", resp.text)
+            st.error(f"Explore failed: {detail}")
+            st.stop()
+
+        st.session_state["explore_result"] = {
+            "subreddit": target_sub,
+            "data": resp.json(),
+        }
+        status.update(label=f"Done exploring r/{target_sub}!", state="complete")
+
+if "explore_result" in st.session_state:
+    explore = st.session_state["explore_result"]
+    explore_data = explore["data"]
+    explore_post = explore_data["post"]
+    explore_filtered = explore_data["filtered_subreddits"]
+
+    st.divider()
+    st.subheader(f"Layer 2: r/{explore['subreddit']}")
+    st.caption(
+        f"Analyzed top post: \"{explore_post['title']}\" "
+        f"({explore_post['score']:,} upvotes)"
+    )
+
+    if explore_filtered:
+        # Show new discoveries vs confirmed connections
+        layer1_names = {s["name"].lower() for s in filtered}
+        new_subs = [s for s in explore_filtered if s["name"].lower() not in layer1_names]
+        confirmed = [s for s in explore_filtered if s["name"].lower() in layer1_names]
+
+        if new_subs:
+            st.markdown("**New discoveries** (not in Layer 1):")
+            new_table = "| Subreddit | Commenters | Relevance | Why |\n"
+            new_table += "|:----------|----------:|:---------:|:----|\n"
+            for s in new_subs:
+                new_table += (
+                    f"| {_sub_link(s['name'])} "
+                    f"| {s['commenter_count']}/{explore_data['commenters_analyzed']} "
+                    f"| {s['relevance_score']}/10 "
+                    f"| {s['reason']} |\n"
+                )
+            st.markdown(new_table)
+
+        if confirmed:
+            st.markdown("**Confirmed** (also found in Layer 1):")
+            conf_table = "| Subreddit | Commenters | Relevance | Why |\n"
+            conf_table += "|:----------|----------:|:---------:|:----|\n"
+            for s in confirmed:
+                conf_table += (
+                    f"| {_sub_link(s['name'])} "
+                    f"| {s['commenter_count']}/{explore_data['commenters_analyzed']} "
+                    f"| {s['relevance_score']}/10 "
+                    f"| {s['reason']} |\n"
+                )
+            st.markdown(conf_table)
+    else:
+        st.info(f"No relevant subreddits found in r/{explore['subreddit']}.")
+
+    # Export explore results
+    st.download_button(
+        f"Export Layer 2 results (JSON)",
+        data=json.dumps(
+            {"exported_at": datetime.now(timezone.utc).isoformat(), **explore_data},
+            indent=2,
+        ),
+        file_name=f"explore_{explore['subreddit']}_{explore_post['post_id']}.json",
+        mime="application/json",
+        key="explore_export",
+    )
+
 st.download_button(
     "Export filtered subreddits (CSV)",
     data=_build_csv(result),
